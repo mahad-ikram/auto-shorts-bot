@@ -1789,11 +1789,119 @@ def audit_and_enforce_2026_seo_rules(seo: Dict, streamer: str, topic: str) -> Di
             f"What would your reaction be if this happened to you on {streamer}'s stream? "
             f"Drop your rating 1–10 below! 👇"
         )
+    seo = critique_and_pick_best_packaging(seo, streamer, hook, transcript)
     linted = lint_title_and_thumb_pairing(seo["title"], seo["thumbnail_badge"])
     seo["title"] = linted["title"]
     seo["thumbnail_badge"] = linted["thumbnail_badge"]
     seo["packaging_score"] = linted["pairing_score"]
     return seo
+
+
+def critique_and_pick_best_packaging(seo: Dict, streamer: str, hook: str, transcript: str) -> Dict:
+    gem_key, groq_key = _resolve_ai_keys()
+    if not (gem_key or groq_key):
+        return seo
+    prompt = (
+        f"You are a ruthless YouTube Shorts CTR Critic for RazonGamerz.\n"
+        f"Streamer: {streamer} | On-screen hook: {hook}\n"
+        f"Draft Title: {seo.get('title')}\nDraft Thumbnail Badge: {seo.get('thumbnail_badge')}\n"
+        f"Transcript snippet: {(transcript or '')[:500]}\n\n"
+        f"Generate 3 competing (title, thumbnail_badge) pairs. Score each 0-100 on: "
+        f"(1) strong hook in first 40 chars, (2) zero clickbait/duplication between title and badge, "
+        f"(3) authentic gaming curiosity gap. Return the #1 highest-scoring winner in strict JSON "
+        f"with keys: winning_title, winning_badge, ctr_score, why."
+    )
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "winning_title": {"type": "STRING"},
+            "winning_badge": {"type": "STRING"},
+            "ctr_score": {"type": "INTEGER"},
+            "why": {"type": "STRING"},
+        },
+        "required": ["winning_title", "winning_badge", "ctr_score", "why"],
+    }
+    try:
+        res = call_gemini_json_with_cascade(prompt, schema)
+        wt = str(res.get("winning_title") or "").strip()
+        wb = str(res.get("winning_badge") or "").strip().upper()
+        if wt and len(wt) >= 12:
+            if "#shorts" not in wt.lower():
+                wt = f"{wt[:85].rstrip()} #Shorts"
+            seo["title"] = wt[:95]
+        if wb and 2 <= len(wb) <= 24:
+            seo["thumbnail_badge"] = wb
+        print(f"[AI CTR CRITIC] Winner (score={res.get('ctr_score')}): '{seo['title']}' | Badge: '{seo['thumbnail_badge']}'")
+    except Exception as exc:
+        print(f"[INFO] 2-Pass CTR Critic skipped ({exc}); using first-pass SEO.")
+    return seo
+
+
+def reply_to_recent_viewer_comments(cloud_state: Dict, max_replies: int = 3, access_token: Optional[str] = None) -> int:
+    token = access_token or refresh_google_access_token()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    ch_res = httpx.get(YT_CHANNELS_URL, params={"part": "id", "mine": "true"}, headers=headers, timeout=15)
+    ch_items = (ch_res.json().get("items") or []) if ch_res.status_code == 200 else []
+    if not ch_items:
+        return 0
+    my_channel_id = ch_items[0]["id"]
+
+    th_res = httpx.get(
+        "https://www.googleapis.com/youtube/v3/commentThreads",
+        params={"part": "snippet", "allThreadsRelatedToChannelId": my_channel_id, "maxResults": 10, "order": "time"},
+        headers=headers,
+        timeout=20,
+    )
+    if th_res.status_code != 200:
+        return 0
+
+    replied = set(cloud_state.get("replied_comment_ids") or [])
+    posted = 0
+    for th in th_res.json().get("items") or []:
+        if posted >= max_replies:
+            break
+        snip = th.get("snippet") or {}
+        top = snip.get("topLevelComment") or {}
+        cid = top.get("id") or ""
+        tsnip = top.get("snippet") or {}
+        author_cid = (tsnip.get("authorChannelId") or {}).get("value", "")
+        text_orig = (tsnip.get("textOriginal") or "").strip()
+        if not cid or cid in replied or author_cid == my_channel_id or not text_orig:
+            continue
+        if int(snip.get("totalReplyCount") or 0) > 0:
+            replied.add(cid)
+            continue
+
+        try:
+            prompt = (
+                f"You are the friendly gaming creator behind YouTube channel RazonGamerz.\n"
+                f"A viewer commented on your Short: {text_orig[:240]!r}\n"
+                f"Write a short, natural, human 1-sentence reply (max 120 chars, casual gamer tone, "
+                f"optional 1 emoji, never robotic, never beg for subs). Return JSON with key: reply."
+            )
+            res = call_gemini_json_with_cascade(
+                prompt,
+                {"type": "OBJECT", "properties": {"reply": {"type": "STRING"}}, "required": ["reply"]},
+            )
+            reply_txt = str(res.get("reply") or "").strip()[:140]
+            if not reply_txt:
+                continue
+            r_post = httpx.post(
+                "https://www.googleapis.com/youtube/v3/comments",
+                params={"part": "snippet"},
+                headers=headers,
+                json={"snippet": {"parentId": cid, "textOriginal": reply_txt}},
+                timeout=20,
+            )
+            if r_post.status_code < 400:
+                replied.add(cid)
+                posted += 1
+                print(f"[AUTO-REPLY] Replied to viewer comment {cid}: '{reply_txt}'")
+        except Exception as exc:
+            print(f"[WARN] Comment reply skipped for {cid}: {exc}")
+
+    cloud_state["replied_comment_ids"] = list(replied)[-150:]
+    return posted
 
 
 def post_engagement_comment(video_id: str, comment_text: str, access_token: Optional[str] = None) -> Optional[str]:

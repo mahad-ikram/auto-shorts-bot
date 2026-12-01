@@ -60,6 +60,7 @@ from youtube_seo_scheduler import (
     upload_and_schedule_short,
     upload_facebook_reel,
     post_engagement_comment,
+    reply_to_recent_viewer_comments,
     send_telegram_summary_card,
     upload_instagram_reel,
 )
@@ -1147,6 +1148,56 @@ def generate_hook_voiceover(text: str, out_mp3: Path) -> Tuple[Optional[Path], f
     return None, 0.0
 
 
+def pick_best_thumbnail_frame(mp4_path: Path, out_jpg: Path, work_dir: Path, dur: float, hook: str) -> Path:
+    import base64
+    from youtube_seo_scheduler import _resolve_ai_keys, extract_json_payload
+    fracs = (0.12, 0.30, 0.50, 0.70, 0.88)
+    cands: List[Path] = []
+    for idx, fr in enumerate(fracs):
+        t_s = max(0.15, min(max(0.2, dur - 0.15), dur * fr))
+        jp = work_dir / f"cand_thumb_{idx}.jpg"
+        try:
+            run_cmd(["ffmpeg", "-y", "-v", "error", "-ss", f"{t_s:.2f}", "-i", str(mp4_path), "-frames:v", "1", "-q:v", "3", str(jp)], timeout=20)
+            if jp.is_file():
+                cands.append(jp)
+        except Exception:
+            continue
+    if not cands:
+        raise RuntimeError("No thumbnail candidate frames could be extracted.")
+
+    chosen = cands[min(1, len(cands) - 1)]
+    gem_key, _ = _resolve_ai_keys()
+    if gem_key and len(cands) >= 2:
+        try:
+            parts: List[Dict] = []
+            for idx, jp in enumerate(cands):
+                parts.append({"text": f"Frame {idx}:"})
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(jp.read_bytes()).decode("ascii")}})
+            parts.append({
+                "text": (
+                    f"Pick the SINGLE best YouTube Shorts thumbnail frame (0 to {len(cands) - 1}) for hook '{hook}'. "
+                    f"Prioritize: (1) clearest high-emotion facial reaction or dramatic gameplay action, (2) zero motion blur, "
+                    f"(3) bright readable lighting. Return strict JSON with keys: best_index (integer), reason (string)."
+                )
+            })
+            r = httpx.post(
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent",
+                params={"key": gem_key},
+                json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
+                timeout=35,
+            )
+            if r.status_code == 200:
+                data = extract_json_payload(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+                bidx = int((data or {}).get("best_index", 1))
+                if 0 <= bidx < len(cands):
+                    chosen = cands[bidx]
+                    print(f"[VISION THUMB PICKER] Selected frame #{bidx}/{len(cands)-1}: {(data or {}).get('reason')}")
+        except Exception as exc:
+            print(f"[INFO] Vision thumbnail picker skipped ({exc}); using frame #1.")
+    shutil.copyfile(str(chosen), str(out_jpg))
+    return out_jpg
+
+
 def render_vertical_short(
     src_mp4: Path,
     out_dir: Path,
@@ -1180,7 +1231,7 @@ def render_vertical_short(
         if cam_box:
             cx, cy, cw, ch = cam_box
             top_h, bot_h = 864, 1056
-            hook_y, cap_y = 185, 864
+            hook_y, cap_y = 115, 864
             vf = (
                 f"[0:v]fps={OUT_FPS},split=2[cam_in][game_in];"
                 f"[cam_in]crop={cw}:{ch}:{cx}:{cy},scale={OUT_W}:{top_h}:force_original_aspect_ratio=increase,crop={OUT_W}:{top_h}:(iw-{OUT_W})/2:0[top_cam];"
@@ -1281,17 +1332,7 @@ def render_vertical_short(
             cwd=work,
         )
 
-        cover_t = min(1.2, max(0.2, (end - start) / 2.0))
-        run_cmd(
-            [
-                "ffmpeg", "-y", "-v", "error",
-                "-ss", f"{cover_t:.2f}",
-                "-i", "out.mp4",
-                "-frames:v", "1", "-q:v", "3",
-                "raw_cover.jpg",
-            ],
-            cwd=work,
-        )
+        pick_best_thumbnail_frame(work / "out.mp4", work / "raw_cover.jpg", work, clip_dur, clip.get("hook", ""))
 
         final_mp4 = out_dir / f"{stem}.mp4"
         final_thumb = out_dir / f"{stem}_thumb.jpg"
@@ -1441,6 +1482,10 @@ if __name__ == "__main__":
     if args.schedule:
         flush_due_instagram_queue(cloud_state, work)
         flush_due_youtube_comments(cloud_state)
+        try:
+            reply_to_recent_viewer_comments(cloud_state, max_replies=3)
+        except Exception as _re:
+            print(f'[WARN] Viewer comment auto-reply skipped: {_re}')
     daily_plan = research_daily_viral_trends(cloud_state, topic_hint=args.topic or env('TOPIC_NICHE', 'auto'))
     if args.schedule or args.auto_24x7:
         try:
