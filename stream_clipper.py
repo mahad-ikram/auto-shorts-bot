@@ -1148,6 +1148,97 @@ def generate_hook_voiceover(text: str, out_mp3: Path) -> Tuple[Optional[Path], f
     return None, 0.0
 
 
+def apply_jump_cut_pacing(
+    src_mp4: Path,
+    words: List[Dict],
+    start: float,
+    end: float,
+    work_dir: Path,
+    gap_threshold: float = 0.85,
+) -> Tuple[Path, List[Dict], float, float]:
+    clip_w = [dict(w) for w in words if start - 0.05 <= w["s"] < end and str(w.get("w", "")).strip()]
+    if len(clip_w) < 6 or (end - start) < 12.0:
+        return src_mp4, words, start, end
+
+    segs: List[Tuple[float, float]] = []
+    cur_s = max(start, clip_w[0]["s"] - 0.15)
+    cur_e = min(end, clip_w[0]["e"] + 0.18)
+    for w in clip_w[1:]:
+        ws = max(start, w["s"] - 0.15)
+        we = min(end, w["e"] + 0.18)
+        if ws - cur_e <= gap_threshold:
+            cur_e = max(cur_e, we)
+        else:
+            segs.append((round(cur_s, 3), round(cur_e, 3)))
+            cur_s, cur_e = ws, we
+    segs.append((round(cur_s, 3), round(cur_e, 3)))
+
+    kept_dur = sum(b - a for a, b in segs)
+    saved = (end - start) - kept_dur
+    if len(segs) <= 1 or saved < 1.5 or kept_dur < 10.0 or len(segs) > 18:
+        return src_mp4, words, start, end
+
+    v_parts, a_parts, concat_in, new_words, out_cursor = [], [], [], [], 0.0
+    for idx, (a, b) in enumerate(segs):
+        v_parts.append(f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[jv{idx}]")
+        a_parts.append(f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS[ja{idx}]")
+        concat_in.append(f"[jv{idx}][ja{idx}]")
+        for w in clip_w:
+            if a - 0.05 <= w["s"] <= b + 0.05:
+                nw = dict(w)
+                nw["s"] = round(out_cursor + max(0.0, w["s"] - a), 2)
+                nw["e"] = round(out_cursor + max(0.05, min(b - a, w["e"] - a)), 2)
+                new_words.append(nw)
+        out_cursor += (b - a)
+
+    fc_jc = ";".join(v_parts + a_parts) + f";{''.join(concat_in)}concat=n={len(segs)}:v=1:a=1[jvo][jao]"
+    jc_mp4 = work_dir / "jumpcut_src.mp4"
+    try:
+        run_cmd([
+            "ffmpeg", "-y", "-v", "error", "-i", str(src_mp4.resolve()),
+            "-filter_complex", fc_jc, "-map", "[jvo]", "-map", "[jao]",
+            "-c:v", "libx264", "-crf", "19", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2", str(jc_mp4),
+        ], timeout=180)
+        if jc_mp4.is_file() and jc_mp4.stat().st_size > 10000:
+            print(f"[JUMP-CUT PACING] Snipped {len(segs) - 1} dead pauses (saved {saved:.1f}s -> {kept_dur:.1f}s tight clip)")
+            return jc_mp4, new_words, 0.0, round(out_cursor, 2)
+    except Exception as exc:
+        print(f"[INFO] Jump-cut skipped ({exc}); using continuous clip.")
+    return src_mp4, words, start, end
+
+
+def prepend_cold_open_teaser(mp4_path: Path, work_dir: Path, dur: float) -> None:
+    if dur < 12.0 or env("ENABLE_COLD_OPEN", "1") == "0":
+        return
+    teaser_start = round(max(4.0, dur * 0.68), 2)
+    teaser_dur = 1.45
+    if teaser_start + teaser_dur >= dur - 0.5:
+        return
+    teased_mp4 = work_dir / "out_cold_open.mp4"
+    fc = (
+        f"[0:v]trim=start={teaser_start:.2f}:duration={teaser_dur:.2f},setpts=PTS-STARTPTS,"
+        f"scale=1124:1998,crop={OUT_W}:{OUT_H}:(iw-{OUT_W})/2:(ih-{OUT_H})/2,setsar=1[tv];"
+        f"[0:a]atrim=start={teaser_start:.2f}:duration={teaser_dur:.2f},asetpts=PTS-STARTPTS,afade=t=out:st=1.25:d=0.2[ta];"
+        f"[0:v]setpts=PTS-STARTPTS,setsar=1[mv];"
+        f"[0:a]asetpts=PTS-STARTPTS[ma];"
+        f"[tv][ta][mv][ma]concat=n=2:v=1:a=1[ov][oa]"
+    )
+    try:
+        run_cmd([
+            "ffmpeg", "-y", "-v", "error", "-i", str(mp4_path),
+            "-filter_complex", fc, "-map", "[ov]", "-map", "[oa]",
+            "-c:v", "libx264", "-crf", "21", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart", str(teased_mp4),
+        ], timeout=180)
+        if teased_mp4.is_file() and teased_mp4.stat().st_size > 10000:
+            shutil.move(str(teased_mp4), str(mp4_path))
+            print(f"[COLD-OPEN TEASER] Prepended 1.5s climax flash-forward from {teaser_start:.1f}s -> 0:00!")
+    except Exception as exc:
+        print(f"[INFO] Cold-open teaser skipped ({exc}).")
+
+
 def pick_best_thumbnail_frame(mp4_path: Path, out_jpg: Path, work_dir: Path, dur: float, hook: str) -> Path:
     import base64
     from youtube_seo_scheduler import _resolve_ai_keys, extract_json_payload
@@ -1214,6 +1305,8 @@ def render_vertical_short(
     start, end = snap_clip_to_sentences(words, float(clip["start"]), float(clip["end"]))
     end = trim_trailing_black_screen(src_mp4, start, end)
     start, end = trim_dead_air_and_fillers(words, start, end)
+    jc_work = Path(tempfile.mkdtemp(prefix='gta6_jc_'))
+    src_mp4, words, start, end = apply_jump_cut_pacing(src_mp4, words, start, end, jc_work)
     ttf_path = _find_system_ttf(style_name)
 
     if layout == "split" and src_w > src_h:
@@ -1284,7 +1377,7 @@ def render_vertical_short(
         has_logo = logo_png.is_file()
         zoom_vf = (
             f"[v0]scale=w='if(between(t,{z_start},{z_end}),1156,{OUT_W})':h='if(between(t,{z_start},{z_end}),2054,{OUT_H})':eval=frame,"
-            f"crop={OUT_W}:{OUT_H}:(iw-{OUT_W})/2:(ih-{OUT_H})/2,setsar=1[vz];"
+            f"crop={OUT_W}:{OUT_H}:(iw-{OUT_W})/2:(ih-{OUT_H})/2,eq=contrast=1.06:brightness=0.02:saturation=1.18,setsar=1[vz];"
             f"[vz]ass=sub.ass:fontsdir=f[v_sub]"
         )
 
@@ -1332,6 +1425,7 @@ def render_vertical_short(
             cwd=work,
         )
 
+        prepend_cold_open_teaser(work / "out.mp4", work, clip_dur)
         pick_best_thumbnail_frame(work / "out.mp4", work / "raw_cover.jpg", work, clip_dur, clip.get("hook", ""))
 
         final_mp4 = out_dir / f"{stem}.mp4"
@@ -1343,6 +1437,7 @@ def render_vertical_short(
         return {"mp4": final_mp4, "thumb": final_thumb, "raw_cover": raw_cover_out, "font_path": ttf_path}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(jc_work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------

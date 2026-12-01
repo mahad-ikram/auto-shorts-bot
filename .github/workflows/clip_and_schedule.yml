@@ -61,6 +61,7 @@ jobs:
       MAX_DAILY_FB: "2"
       MAX_DAILY_IG: "2"
       MIN_VIRAL_SCORE: "72"
+      STRICT_NICHE_LOCK: "gta"
       TOPIC_NICHE: ${{ github.event.inputs.topic_niche || vars.TOPIC_NICHE || 'auto' }}
 
     steps:

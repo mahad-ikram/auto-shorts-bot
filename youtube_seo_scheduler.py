@@ -610,6 +610,14 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                         "dedup_key": dedup_key,
                         "fallback_url": "",
                     }))
+            niche_lock = env("STRICT_NICHE_LOCK", "gta").strip().lower()
+            if niche_lock and niche_lock != "all":
+                matched_niche = [c for c in live_candidates if niche_lock in (c[3].get("title", "")).lower() or "grand theft auto" in (c[3].get("title", "")).lower()]
+                if matched_niche:
+                    live_candidates = matched_niche
+                else:
+                    print(f"[NICHE LOCK] No live preferred streamer playing '{niche_lock}' right now; checking top streams...")
+                    live_candidates = []
             if live_candidates:
                 live_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
                 best = live_candidates[0][3]
@@ -632,6 +640,10 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                 if dedup_key in processed:
                     continue
                 game_name = (node.get("game") or {}).get("name") or "Gaming"
+                niche_lock = env("STRICT_NICHE_LOCK", "gta").strip().lower()
+                blob_top = f"{node.get('title') or ''} {game_name}".lower()
+                if niche_lock and niche_lock != "all" and niche_lock not in blob_top and "grand theft auto" not in blob_top:
+                    continue
                 hit = {
                     "url": f"https://www.twitch.tv/{login}",
                     "video_id": str(node.get("id") or login),
