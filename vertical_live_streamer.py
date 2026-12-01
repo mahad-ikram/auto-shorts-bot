@@ -22,7 +22,9 @@ from youtube_seo_scheduler import (
     drive_download_file,
     env,
     extract_drive_folder_id,
+    load_cloud_state,
     refresh_google_access_token,
+    research_daily_viral_trends,
 )
 
 YT_LIVE_BROADCASTS_URL = "https://www.googleapis.com/youtube/v3/liveBroadcasts"
@@ -170,7 +172,7 @@ def list_drive_shorts_for_live(max_clips: int = 15) -> List[Dict]:
     return found[:max_clips]
 
 
-def generate_live_seo(clip_titles: List[str], rotation_idx: int = 0) -> Dict[str, str]:
+def generate_live_seo(clip_titles: List[str], rotation_idx: int = 0, trending_keywords: Optional[List[str]] = None) -> Dict[str, str]:
     fallback_titles = [
         "🔴 LIVE: GTA 6 Craziest Moments & Reactions! (Sub Goal: 1,000) #GTA6 #Shorts",
         "🔴 LIVE: IShowSpeed, Kai Cenat & Top GTA 6 Clips Non-Stop! #GTA6 #GamingLive",
@@ -181,7 +183,7 @@ def generate_live_seo(clip_titles: List[str], rotation_idx: int = 0) -> Dict[str
     try:
         prompt = (
             f"Write a high-CTR YouTube Vertical Live stream title (max 90 chars, starts with '🔴 LIVE:', includes a subscriber/curiosity hook and #GTA6) "
-            f"and a 3-sentence live description for RazonGamerz. Rotation #{rotation_idx + 1}. Featured clips:\n" + "\n".join(clip_titles[:8])
+            f"and a 3-sentence live description for RazonGamerz. Rotation #{rotation_idx + 1}.\n"f"LIVE RISING SEARCH TERMS TODAY: {trending_keywords[:6] if trending_keywords else []}\n"f"Featured clips:\n" + "\n".join(clip_titles[:8])
         )
         res = call_gemini_json_with_cascade(
             prompt,
@@ -307,7 +309,10 @@ if __name__ == "__main__":
             first_line = (item.get("description") or "").splitlines()[0].strip() if item.get("description") else item["name"]
             clip_titles.append(re.sub(r"#\w+", "", first_line).strip())
 
-        seo0 = generate_live_seo(clip_titles, rotation_idx=0)
+        live_state = load_cloud_state()
+        live_trends = research_daily_viral_trends(live_state)
+        trend_kws = live_trends.get("viral_keywords") or []
+        seo0 = generate_live_seo(clip_titles, rotation_idx=0, trending_keywords=trend_kws)
         live_thumb = build_live_thumbnail(norm_clips[0], work / "live_thumb.jpg", work, badge=seo0["badge"])
         broadcast_id, rtmp_url = create_youtube_vertical_broadcast(seo0["title"], seo0["description"], live_thumb)
 
@@ -320,7 +325,7 @@ if __name__ == "__main__":
         def _title_rotator():
             rot = 1
             while not stop_ev.wait(max(300, args.rotate_minutes * 60)):
-                seo_n = generate_live_seo(clip_titles, rotation_idx=rot)
+                seo_n = generate_live_seo(clip_titles, rotation_idx=rot, trending_keywords=trend_kws)
                 update_live_metadata(broadcast_id, seo_n["title"], seo_n["description"])
                 rot += 1
 

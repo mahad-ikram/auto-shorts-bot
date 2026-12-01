@@ -189,6 +189,28 @@ def call_gemini_json_with_cascade(prompt: str, schema: Dict, ai_key: Optional[st
     raise RuntimeError(f"All free AI models exhausted or unavailable: {last_err}")
 
 
+def fetch_google_trends_with_volume(geo: str = "US", limit: int = 25) -> List[Dict[str, str]]:
+    import xml.etree.ElementTree as ET
+    out: List[Dict[str, str]] = []
+    try:
+        r = httpx.get("https://trends.google.com/trending/rss", params={"geo": geo}, timeout=10.0)
+        if r.status_code != 200:
+            return []
+        root = ET.fromstring(r.text)
+        for item in root.findall(".//item")[:limit]:
+            t = (item.findtext("title") or "").strip()
+            vol = ""
+            for child in item:
+                if child.tag.endswith("approx_traffic") and child.text:
+                    vol = child.text.strip()
+                    break
+            if t:
+                out.append({"term": t, "volume": vol or "Rising"})
+    except Exception:
+        pass
+    return out
+
+
 def research_daily_viral_trends(state: Dict, topic_hint: str = "auto") -> Dict:
     """
     Runs once per day (cached in `bot_state_ledger.json['daily_trend_plan']`).
@@ -213,10 +235,20 @@ def research_daily_viral_trends(state: Dict, topic_hint: str = "auto") -> Dict:
         state["daily_trend_plan"] = plan
         return plan
 
+    live_rss = fetch_google_trends_with_volume(geo=env("TRENDS_GEO", "US"), limit=25)
+    rss_summary = ", ".join(f"{x['term']} ({x['volume']})" for x in live_rss[:20]) or "None"
+    yt_auto = []
+    for seed in ("GTA 6", "GTA 6 gameplay", "GTA 6 live"):
+        yt_auto.extend(fetch_youtube_autocomplete_keywords(seed, gl=env("TRENDS_GEO", "US"), limit=5))
+    yt_auto_summary = ", ".join(dict.fromkeys(yt_auto))[:400] or "GTA 6 live gameplay"
+
     prompt = (
-        f"Today is {today_str}. Research the hottest viral trends, breakout storylines, and top searched "
-        f"keywords on YouTube Shorts and Google right now for: {niche}.\n"
-        f"Return JSON with keys: 'focus_niche' (string), 'viral_keywords' (array of 8 search terms), "
+        f"Today is {today_str}. You are the Trend Intelligence Director for gaming channel RazonGamerz.\n"
+        f"Target Niche: {niche}\n"
+        f"LIVE US Google Trends (with search volume): {rss_summary}\n"
+        f"LIVE YouTube Search Autocomplete: {yt_auto_summary}\n\n"
+        f"Filter out non-gaming news/politics/sports. Combine any spiking gaming/GTA 6 trends with the live YouTube Search terms above.\n"
+        f"Return JSON with keys: 'focus_niche' (string), 'viral_keywords' (array of 8 highest-volume search terms), "
         f"'hook_angles' (array of 5 short ALL-CAPS 4-word video hooks), and "
         f"'dynamic_search_queries' (array of 2 YouTube live search strings)."
     )
@@ -565,7 +597,11 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                     is_pref = 1 if (preferred_url and login.lower() == logins_to_check[0]) else 0
                     viewers = int(s.get("viewersCount") or 0)
                     game_name = (s.get("game") or {}).get("name") or "Gaming"
-                    live_candidates.append((is_pref, viewers, {
+                    stream_blob = f"{s.get('title') or ''} {game_name}".lower()
+                    trend_kws = [k.lower() for k in ((st.get("daily_trend_plan") or {}).get("viral_keywords") or [])]
+                    trend_score = 3 if ("gta" in stream_blob or "grand theft auto" in stream_blob) else 0
+                    trend_score += sum(1 for kw in trend_kws if any(tok in stream_blob for tok in kw.split() if len(tok) >= 4))
+                    live_candidates.append((is_pref, trend_score, viewers, {
                         "url": f"https://www.twitch.tv/{login}",
                         "video_id": str(s.get("id")),
                         "title": f"{s.get('title') or game_name} ({game_name})",
@@ -575,9 +611,9 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                         "fallback_url": "",
                     }))
             if live_candidates:
-                live_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
-                best = live_candidates[0][2]
-                print(f"[TWITCH LIVE DISCOVERY] Found active stream @{best['uploader']} ({live_candidates[0][1]:,} viewers): {best['title']} ({best['url']})")
+                live_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+                best = live_candidates[0][3]
+                print(f"[TWITCH TREND-GUIDED DISCOVERY] Picked @{best['uploader']} (trend_score={live_candidates[0][1]}, {live_candidates[0][2]:,} viewers): {best['title']} ({best['url']})")
                 return best
     except Exception as exc:
         print(f"[WARN] Twitch preferred batch lookup error: {exc}")
@@ -1100,6 +1136,7 @@ def generate_gta6_seo_metadata(
     ai_key: Optional[str] = None,
     model: str = "gemini-2.5-flash",
     topic: Optional[str] = None,
+    trending_keywords: Optional[List[str]] = None,
 ) -> Dict:
     key = ai_key or env("AI_API_KEY")
     topic_hint = (topic or env("TOPIC_NICHE", "auto")).strip() or "auto"
@@ -1108,7 +1145,7 @@ def generate_gta6_seo_metadata(
         streamer=streamer or "Streamer",
         stream_title=stream_title or "Live Stream Highlight",
         hook=hook or "INSANE CLIP",
-        transcript=(transcript or "")[:2500],
+        transcript=(transcript or "")[:2500] + (f"\n\nLIVE RISING YOUTUBE/GOOGLE SEARCH TERMS TODAY (weave 1-2 naturally into title/description/tags if relevant): {trending_keywords[:6]}" if trending_keywords else ""),
     )
 
     if key or env("GROQ_API_KEY"):

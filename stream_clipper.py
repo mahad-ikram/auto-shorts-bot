@@ -1546,6 +1546,7 @@ if __name__ == "__main__":
             stream_title=ingested["title"],
             hook=clip.get("hook", ""),
             transcript=clip_transcript,
+            trending_keywords=(daily_plan or {}).get("viral_keywords"),
         )
         build_shorts_thumbnail(frame_jpg=out["raw_cover"], out_jpg=out["thumb"], badge_text=seo.get("thumbnail_badge") or clip.get("hook", ""), font_path=out.get("font_path"), theme=chosen_style)
         out["raw_cover"].unlink(missing_ok=True)
