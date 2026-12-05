@@ -610,14 +610,14 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                         "dedup_key": dedup_key,
                         "fallback_url": "",
                     }))
+            live_candidates = [c for c in live_candidates if not _is_afk_or_wrong_niche(c[3].get("title", ""), strict_niche=False)]
             niche_lock = env("STRICT_NICHE_LOCK", "gta").strip().lower()
             if niche_lock and niche_lock != "all":
                 matched_niche = [c for c in live_candidates if niche_lock in (c[3].get("title", "")).lower() or "grand theft auto" in (c[3].get("title", "")).lower()]
                 if matched_niche:
                     live_candidates = matched_niche
                 else:
-                    print(f"[NICHE LOCK] No live preferred streamer playing '{niche_lock}' right now; checking top streams...")
-                    live_candidates = []
+                    print(f"[NICHE LOCK] No preferred streamer live on '{niche_lock}' right now; falling back to top live gaming streamer...")
             if live_candidates:
                 live_candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
                 best = live_candidates[0][3]
@@ -642,7 +642,7 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
                 game_name = (node.get("game") or {}).get("name") or "Gaming"
                 niche_lock = env("STRICT_NICHE_LOCK", "gta").strip().lower()
                 blob_top = f"{node.get('title') or ''} {game_name}".lower()
-                if niche_lock and niche_lock != "all" and niche_lock not in blob_top and "grand theft auto" not in blob_top:
+                if _is_afk_or_wrong_niche(blob_top, strict_niche=False):
                     continue
                 hit = {
                     "url": f"https://www.twitch.tv/{login}",
@@ -678,6 +678,20 @@ def discover_live_twitch_stream(state: Optional[Dict] = None, preferred_url: str
         except Exception:
             continue
     return None
+
+
+_AFK_OR_DROP_KEYWORDS = ("twitch drop", "drops enabled", "pirate token", "24/7", "rerun", "rebroadcast", "afk", "waiting room", "countdown")
+
+
+def _is_afk_or_wrong_niche(title: str, strict_niche: bool = True) -> bool:
+    tl = (title or "").lower()
+    if any(k in tl for k in _AFK_OR_DROP_KEYWORDS):
+        return True
+    if strict_niche:
+        niche = env("STRICT_NICHE_LOCK", "gta").strip().lower()
+        if niche and niche != "all" and niche not in tl and "grand theft auto" not in tl:
+            return True
+    return False
 
 
 def discover_active_stream(
@@ -720,6 +734,9 @@ def discover_active_stream(
                 if cid:
                     found = _check_youtube_channel_live_or_recent(cid, st, token)
                     if found:
+                        if _is_afk_or_wrong_niche(found.get("title", ""), strict_niche=True):
+                            print(f"[DISCOVERY SKIP] Skipping {handle} (AFK/drops or off-niche): {found['title']}")
+                            continue
                         found["fallback_url"] = fallback_url
                         print(f"[DISCOVERY] Found active YouTube channel {handle}: {found['title']} ({found['url']})")
                         return found
