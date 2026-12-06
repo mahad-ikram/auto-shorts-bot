@@ -1818,7 +1818,7 @@ def audit_and_enforce_2026_seo_rules(seo: Dict, streamer: str, topic: str) -> Di
             f"What would your reaction be if this happened to you on {streamer}'s stream? "
             f"Drop your rating 1–10 below! 👇"
         )
-    seo = critique_and_pick_best_packaging(seo, streamer, seo.get("thumbnail_badge", ""), transcript)
+    seo = critique_and_pick_best_packaging(seo, streamer, seo.get("thumbnail_badge", ""), seo.get("description", ""))
     linted = lint_title_and_thumb_pairing(seo["title"], seo["thumbnail_badge"])
     seo["title"] = linted["title"]
     seo["thumbnail_badge"] = linted["thumbnail_badge"]
